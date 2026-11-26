@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useSyncExternalStore, type ReactNode } from 'react'
 
 // Demo-only session: picks a role, never collects credentials. Stored in
 // sessionStorage so it lasts for the browser tab, and read after hydration.
@@ -12,25 +12,38 @@ type Session = {
 }
 
 const KEY = 'concept-demo-role'
+const SESSION_EVENT = 'concept-demo-session-change'
 const SessionContext = createContext<Session | null>(null)
 
-export function DemoSessionProvider({ children }: { children: ReactNode }) {
-  const [role, setRole] = useState<DemoRole | null>(null)
-  const [ready, setReady] = useState(false)
+function subscribeSession(cb: () => void) {
+  window.addEventListener(SESSION_EVENT, cb)
+  window.addEventListener('storage', cb)
+  return () => {
+    window.removeEventListener(SESSION_EVENT, cb)
+    window.removeEventListener('storage', cb)
+  }
+}
 
-  useEffect(() => {
-    const stored = window.sessionStorage.getItem(KEY)
-    if (stored === 'customer' || stored === 'admin') setRole(stored)
-    setReady(true)
-  }, [])
+function getRoleSnapshot(): DemoRole | null {
+  const stored = window.sessionStorage.getItem(KEY)
+  return stored === 'customer' || stored === 'admin' ? stored : null
+}
+
+export function DemoSessionProvider({ children }: { children: ReactNode }) {
+  const role = useSyncExternalStore(subscribeSession, getRoleSnapshot, () => null)
+  const ready = useSyncExternalStore(
+    subscribeSession,
+    () => true,
+    () => false,
+  )
 
   const signIn = useCallback((r: DemoRole) => {
     window.sessionStorage.setItem(KEY, r)
-    setRole(r)
+    window.dispatchEvent(new Event(SESSION_EVENT))
   }, [])
   const signOut = useCallback(() => {
     window.sessionStorage.removeItem(KEY)
-    setRole(null)
+    window.dispatchEvent(new Event(SESSION_EVENT))
   }, [])
 
   return (

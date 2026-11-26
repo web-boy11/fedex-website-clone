@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react'
 import { createServerFn } from '@tanstack/react-start'
 import type { Shipment, TrackingStatus } from '@/lib/site-data'
 
@@ -65,6 +66,36 @@ export function clearEmailOutbox() {
   if (typeof window === 'undefined') return
   window.localStorage.removeItem(EMAIL_STORAGE_KEY)
   window.dispatchEvent(new Event(EMAIL_UPDATE_EVENT))
+}
+
+const EMPTY_EMAILS: Array<DispatchedEmail> = []
+let cachedOutboxRaw: string | null | undefined = undefined
+let cachedOutbox: Array<DispatchedEmail> = EMPTY_EMAILS
+
+function subscribeEmailOutbox(cb: () => void) {
+  window.addEventListener(EMAIL_UPDATE_EVENT, cb)
+  window.addEventListener('storage', cb)
+  return () => {
+    window.removeEventListener(EMAIL_UPDATE_EVENT, cb)
+    window.removeEventListener('storage', cb)
+  }
+}
+
+function getEmailOutboxSnapshot(): Array<DispatchedEmail> {
+  if (typeof window === 'undefined') return EMPTY_EMAILS
+  const raw = window.localStorage.getItem(EMAIL_STORAGE_KEY)
+  if (raw === cachedOutboxRaw) return cachedOutbox
+  cachedOutboxRaw = raw
+  cachedOutbox = getEmailOutbox()
+  return cachedOutbox
+}
+
+export function useEmailOutbox(): Array<DispatchedEmail> {
+  return useSyncExternalStore(
+    subscribeEmailOutbox,
+    getEmailOutboxSnapshot,
+    () => EMPTY_EMAILS,
+  )
 }
 
 function getTrackingBaseUrl(): string {
@@ -216,8 +247,8 @@ export async function sendEmail({
     ' ' +
     now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 
-  let mode: 'sandbox' | 'live' = 'sandbox'
-  let status: 'delivered' | 'failed' = 'delivered'
+  let mode: 'sandbox' | 'live'
+  const status: 'delivered' | 'failed' = 'delivered'
   let notes: string | undefined
   let sender = from || DEFAULT_FROM_EMAIL
   const effectiveTo = isRealEmail(to) ? to.trim() : ADMIN_EMAIL
@@ -239,7 +270,6 @@ export async function sendEmail({
 
     if (serverResult.success) {
       mode = 'live'
-      status = 'delivered'
       const via =
         serverResult.provider === 'tradeenergy-relay'
           ? 'tradeenergy.app Relay'
@@ -248,12 +278,10 @@ export async function sendEmail({
       notes = `Delivered via ${via} to ${rcpts} (ID: ${serverResult.id})`
     } else {
       mode = 'sandbox'
-      status = 'delivered'
       notes = `Recorded to outbox (admin mirror: ${ADMIN_EMAIL}). Gateway note: ${serverResult.error}`
     }
   } catch (err) {
     mode = 'sandbox'
-    status = 'delivered'
     notes = `Dispatched locally: ${err instanceof Error ? err.message : 'SSR unavailable'}`
   }
 

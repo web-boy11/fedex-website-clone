@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { createServerFn } from '@tanstack/react-start'
 import {
   shipments as initialShipments,
@@ -219,9 +219,9 @@ export function manifestToShipment(m: SyncedManifestPayload): Shipment {
     .filter(Boolean)
     .join(', ')
 
-  let status: TrackingStatus = 'label-created'
-  let progress = 0.25
-  let estimatedDelivery = 'In 2–4 business days · Enclosed Freight'
+  let status: TrackingStatus
+  let progress: number
+  let estimatedDelivery: string
 
   switch (m.orderStatus) {
     case 'delivered':
@@ -526,26 +526,35 @@ export function resetShipmentsToDefaults() {
   loadSampleShipments()
 }
 
+const EMPTY_SHIPMENTS: Array<Shipment> = []
+let cachedShipmentsRaw: string | null | undefined = undefined
+let cachedShipmentsList: Array<Shipment> = EMPTY_SHIPMENTS
+
+function subscribeShipments(cb: () => void) {
+  window.addEventListener(UPDATE_EVENT, cb)
+  window.addEventListener('storage', cb)
+  return () => {
+    window.removeEventListener(UPDATE_EVENT, cb)
+    window.removeEventListener('storage', cb)
+  }
+}
+
+function getShipmentsSnapshot(): Array<Shipment> {
+  if (typeof window === 'undefined') return EMPTY_SHIPMENTS
+  const raw = window.localStorage.getItem(STORAGE_KEY)
+  if (raw === cachedShipmentsRaw) return cachedShipmentsList
+  cachedShipmentsRaw = raw
+  cachedShipmentsList = loadShipmentsFromStorage()
+  return cachedShipmentsList
+}
+
 /** React hook for subscribing to all shipments */
 export function useShipments(): Array<Shipment> {
-  const [data, setData] = useState<Array<Shipment>>([])
-
-  useEffect(() => {
-    setData(loadShipmentsFromStorage())
-
-    const handleUpdate = () => {
-      setData(loadShipmentsFromStorage())
-    }
-
-    window.addEventListener(UPDATE_EVENT, handleUpdate)
-    window.addEventListener('storage', handleUpdate)
-    return () => {
-      window.removeEventListener(UPDATE_EVENT, handleUpdate)
-      window.removeEventListener('storage', handleUpdate)
-    }
-  }, [])
-
-  return data
+  return useSyncExternalStore(
+    subscribeShipments,
+    getShipmentsSnapshot,
+    () => EMPTY_SHIPMENTS,
+  )
 }
 
 /** High-performance tracking hook: local cache -> URL ?ref= sync -> live TradeEnergy Hub API lookup */
@@ -553,71 +562,84 @@ export function useShipment(
   trackingNumber?: string,
   syncedRef?: string,
 ): { shipment: Shipment | undefined; isLoading: boolean; refresh: () => Promise<void> } {
-  const [shipment, setShipment] = useState<Shipment | undefined>(undefined)
-  const [isLoading, setIsLoading] = useState<boolean>(false)
+  const allShipments = useShipments()
+  const [remoteState, setRemoteState] = useState<{
+    id: string
+    shipment?: Shipment
+    loading: boolean
+  } | null>(null)
 
-  const syncRemote = useCallback(async (id: string) => {
-    setIsLoading(true)
+  const decodedFromRef = useMemo(
+    () => (syncedRef ? decodeSyncedManifest(syncedRef) : undefined),
+    [syncedRef],
+  )
+
+  const localMatch = useMemo(() => {
+    if (!trackingNumber) return undefined
+    const clean = normalizeTrackingCode(trackingNumber).replace(/-/g, '')
+    if (!clean) return undefined
+    return (
+      allShipments.find(
+        (s) =>
+          normalizeTrackingCode(s.trackingNumber).replace(/-/g, '') === clean ||
+          (s.orderNumber && normalizeTrackingCode(s.orderNumber).replace(/-/g, '') === clean),
+      ) ??
+      initialShipments.find(
+        (s) => normalizeTrackingCode(s.trackingNumber).replace(/-/g, '') === clean,
+      )
+    )
+  }, [trackingNumber, allShipments])
+
+  // Persist deep-linked manifest into local storage after hydration
+  useEffect(() => {
+    if (decodedFromRef) {
+      upsertSyncedShipment(decodedFromRef)
+    }
+  }, [decodedFromRef])
+
+  const syncRemote = useCallback(async (id: string, isCancelled?: () => boolean) => {
+    setRemoteState({ id, loading: true })
     try {
       const res = await lookupTradeEnergyShipmentServerFn({ data: { id } })
+      if (isCancelled?.()) return
       if (res.found && res.manifest) {
         const mapped = manifestToShipment(res.manifest)
         upsertSyncedShipment(mapped)
-        setShipment(mapped)
+        setRemoteState({ id, shipment: mapped, loading: false })
+        return
       }
+      setRemoteState({ id, loading: false })
     } catch {
-      // keep existing local state if remote unavailable
-    } finally {
-      setIsLoading(false)
+      if (!isCancelled?.()) {
+        setRemoteState({ id, loading: false })
+      }
     }
   }, [])
 
   useEffect(() => {
-    if (!trackingNumber) {
-      setShipment(undefined)
-      setIsLoading(false)
-      return
-    }
-
-    // 1. Instant URL manifest hydration (from tradeenergyhub.com deep-links)
-    if (syncedRef) {
-      const decoded = decodeSyncedManifest(syncedRef)
-      if (decoded) {
-        upsertSyncedShipment(decoded)
-        setShipment(decoded)
-        setIsLoading(false)
-        return
+    if (!trackingNumber || decodedFromRef || localMatch) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (!cancelled) {
+        void syncRemote(trackingNumber, () => cancelled)
       }
-    }
-
-    // 2. Instant local store / sample lookup
-    const local = findShipment(trackingNumber)
-    if (local) {
-      setShipment(local)
-      setIsLoading(false)
-    } else {
-      // 3. Live remote lookup on TradeEnergy Hub
-      setShipment(undefined)
-      void syncRemote(trackingNumber)
-    }
-
-    const handleUpdate = () => {
-      const refreshed = findShipment(trackingNumber)
-      if (refreshed) setShipment(refreshed)
-    }
-
-    window.addEventListener(UPDATE_EVENT, handleUpdate)
-    window.addEventListener('storage', handleUpdate)
+    }, 0)
     return () => {
-      window.removeEventListener(UPDATE_EVENT, handleUpdate)
-      window.removeEventListener('storage', handleUpdate)
+      cancelled = true
+      window.clearTimeout(timer)
     }
-  }, [trackingNumber, syncedRef, syncRemote])
+  }, [trackingNumber, decodedFromRef, localMatch, syncRemote])
 
   const refresh = useCallback(async () => {
     if (!trackingNumber) return
     await syncRemote(trackingNumber)
   }, [trackingNumber, syncRemote])
+
+  const activeRemote =
+    remoteState && trackingNumber && remoteState.id === trackingNumber ? remoteState : null
+
+  const shipment = decodedFromRef ?? localMatch ?? activeRemote?.shipment
+  const isLoading = Boolean(trackingNumber && !shipment && activeRemote?.loading)
 
   return { shipment, isLoading, refresh }
 }

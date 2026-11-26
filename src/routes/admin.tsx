@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useSyncExternalStore } from 'react'
 import { createFileRoute, Link } from '@tanstack/react-router'
 import {
   CheckCircle2,
@@ -61,15 +61,29 @@ import {
   ADMIN_EMAIL,
   sendEmail,
   createStatusUpdateHtml,
-  getEmailOutbox,
   clearEmailOutbox,
-  type DispatchedEmail,
+  useEmailOutbox,
 } from '@/lib/email-service'
 import { cn } from '@/lib/utils'
 import { adminUsers, dailyShipmentsK, supportTickets, type AdminUser, type Shipment, type TrackingStatus } from '@/lib/site-data'
 
 const STAFF_PIN = 'fedex2026'
 const AUTH_KEY = 'fedex_staff_auth_session'
+const AUTH_EVENT = 'fedex_staff_auth_updated'
+
+function subscribeStaffAuth(cb: () => void) {
+  window.addEventListener(AUTH_EVENT, cb)
+  window.addEventListener('storage', cb)
+  return () => {
+    window.removeEventListener(AUTH_EVENT, cb)
+    window.removeEventListener('storage', cb)
+  }
+}
+
+function getStaffAuthSnapshot() {
+  if (typeof window === 'undefined') return false
+  return window.sessionStorage.getItem(AUTH_KEY) === 'true'
+}
 
 export const Route = createFileRoute('/admin')({
   head: () => ({ meta: [{ title: 'Operations Console — Staff Gateway' }] }),
@@ -77,20 +91,19 @@ export const Route = createFileRoute('/admin')({
 })
 
 function AdminPage() {
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false)
+  const isAuthenticated = useSyncExternalStore(
+    subscribeStaffAuth,
+    getStaffAuthSnapshot,
+    () => false,
+  )
   const [pinInput, setPinInput] = useState('')
   const [errorMsg, setErrorMsg] = useState('')
-
-  useEffect(() => {
-    const isAuth = sessionStorage.getItem(AUTH_KEY) === 'true'
-    setIsAuthenticated(isAuth)
-  }, [])
 
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault()
     if (pinInput.trim() === STAFF_PIN) {
       sessionStorage.setItem(AUTH_KEY, 'true')
-      setIsAuthenticated(true)
+      window.dispatchEvent(new Event(AUTH_EVENT))
       setErrorMsg('')
       toast.success('Staff Console Unlocked')
     } else {
@@ -100,7 +113,7 @@ function AdminPage() {
 
   const handleLogout = () => {
     sessionStorage.removeItem(AUTH_KEY)
-    setIsAuthenticated(false)
+    window.dispatchEvent(new Event(AUTH_EVENT))
     setPinInput('')
     toast('Staff Console Locked')
   }
@@ -185,19 +198,12 @@ function AdminDashboard({ onLock }: { onLock: () => void }) {
   const [eventDescription, setEventDescription] = useState('')
 
   // Email outbox state
-  const [outbox, setOutbox] = useState<Array<DispatchedEmail>>([])
-  const [previewEmail, setPreviewEmail] = useState<DispatchedEmail | null>(null)
+  const outbox = useEmailOutbox()
+  const [previewEmail, setPreviewEmail] = useState<(typeof outbox)[number] | null>(null)
   const [previewOpen, setPreviewOpen] = useState(false)
   const [testEmailOpen, setTestEmailOpen] = useState(false)
   const [testEmailTo, setTestEmailTo] = useState('')
   const [testEmailSending, setTestEmailSending] = useState(false)
-
-  useEffect(() => {
-    setOutbox(getEmailOutbox())
-    const handleUpdate = () => setOutbox(getEmailOutbox())
-    window.addEventListener('fedex_email_outbox_updated', handleUpdate)
-    return () => window.removeEventListener('fedex_email_outbox_updated', handleUpdate)
-  }, [])
 
   // Metrics
   const totalVolumeK = dailyShipmentsK.reduce((acc, curr) => acc + curr, 0)
@@ -535,7 +541,6 @@ const handleSendTestEmail = async (e: React.FormEvent) => {
                   variant="outline"
                   onClick={() => {
                     clearEmailOutbox()
-                    setOutbox([])
                     toast.success('Outbox cleared')
                   }}
                   disabled={outbox.length === 0}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { createFileRoute, Link } from '@tanstack/react-router'
 import {
   Check,
@@ -84,7 +84,10 @@ function ShippingPage() {
             />
           </TabsContent>
           <TabsContent value="create">
-            <CreateShipment initialService={preselectedService} />
+            <CreateShipment
+              service={preselectedService}
+              onServiceChange={setPreselectedService}
+            />
           </TabsContent>
           <TabsContent value="pickup">
             <SchedulePickup />
@@ -223,7 +226,17 @@ const SETTLEMENT_METHODS = [
   },
 ] as const
 
-function CreateShipment({ initialService = 'priority-overnight' }: { initialService?: string }) {
+function generateSettlementRef() {
+  return `TE-${Math.random().toString(36).substring(2, 10).toUpperCase()}`
+}
+
+function CreateShipment({
+  service,
+  onServiceChange,
+}: {
+  service: string
+  onServiceChange: (service: string) => void
+}) {
   const [step, setStep] = useState(0)
   const [sender, setSender] = useState<Address>({
     name: 'TradeEnergy Hub Fulfillment',
@@ -236,12 +249,7 @@ function CreateShipment({ initialService = 'priority-overnight' }: { initialServ
   const [recipient, setRecipient] = useState<Address>(emptyAddress)
   const [itemDescription, setItemDescription] = useState('')
   const [weight, setWeight] = useState('4.5')
-  const [service, setService] = useState(initialService)
   const [signature, setSignature] = useState(true)
-
-  useEffect(() => {
-    setService(initialService)
-  }, [initialService])
 
   // Step 4 — Settlement & Payment
   const [settlementMethod, setSettlementMethod] = useState<string>('tradeenergy-wallet')
@@ -284,9 +292,7 @@ function CreateShipment({ initialService = 'priority-overnight' }: { initialServ
       ' · ' +
       now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     const receiptId = generateReceiptId()
-    const autoRef =
-      paymentReference.trim() ||
-      `TE-${Math.random().toString(36).substring(2, 10).toUpperCase()}`
+    const autoRef = paymentReference.trim() || generateSettlementRef()
 
     const newShipment = createShipment({
       senderName: sender.name,
@@ -567,7 +573,7 @@ function CreateShipment({ initialService = 'priority-overnight' }: { initialServ
                 />
               </Field>
             </div>
-            <RadioGroup value={service} onValueChange={setService} className="gap-2">
+            <RadioGroup value={service} onValueChange={onServiceChange} className="gap-2">
               {rateOptions.map((o) => (
                 <Label
                   key={o.id}
