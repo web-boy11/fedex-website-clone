@@ -21,9 +21,12 @@ export function TrackForm({
   const navigate = useNavigate()
 
   function submit(id: string) {
-    const clean = id.replace(/\s+/g, '')
-    if (!/^\d{12}$/.test(clean)) {
-      setError('Enter a 12-digit tracking number.')
+    const clean = id.replace(/\s+/g, '').toUpperCase()
+    // Support standard 12-digit FedEx numbers AND TradeEnergy Hub waybills (FX-TSLA-..., TT-...)
+    const isValidFedEx = /^\d{12}$/.test(clean)
+    const isValidTradeEnergy = /^(FX|TT)-[A-Z0-9-]{6,24}$/.test(clean)
+    if (!isValidFedEx && !isValidTradeEnergy) {
+      setError('Enter a 12-digit FedEx number or TradeEnergy waybill (e.g. 778899001122 or FX-TSLA-12345678US).')
       return
     }
     setError(null)
@@ -44,13 +47,12 @@ export function TrackForm({
         </label>
         <Input
           id="track-input"
-          inputMode="numeric"
-          placeholder="Tracking number (e.g. 778899001122)"
+          placeholder="Tracking number or TradeEnergy waybill (e.g. 778899001122)"
           value={value}
           onChange={(e) => setValue(e.target.value)}
           aria-invalid={!!error}
           aria-describedby={error ? 'track-error' : undefined}
-          className="h-12 flex-1 bg-background text-base text-foreground"
+          className="h-12 flex-1 bg-background text-base text-foreground font-mono"
         />
         <Button
           type="submit"

@@ -122,10 +122,11 @@ export function ShippingLabel({
             <div className="border-b-2 border-black pb-2 flex justify-between items-start">
               <div>
                 <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-600">Origin / Shipper</div>
-                <div className="font-bold text-sm">OFFICE DISPATCH</div>
-                <div className="text-[11px] leading-tight">
-                  <div>120 W 42ND ST</div>
-                  <div>NEW YORK, NY 10036</div>
+                <div className="font-bold text-sm uppercase">
+                  {shipment.senderName || 'OFFICE DISPATCH'}
+                </div>
+                <div className="text-[11px] leading-tight uppercase">
+                  <div>{shipment.senderAddress || shipment.origin}</div>
                   <div>UNITED STATES</div>
                 </div>
               </div>
@@ -146,12 +147,19 @@ export function ShippingLabel({
             <div className="py-3 border-b-2 border-black">
               <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-600">Ship To:</div>
               <div className="font-extrabold text-base uppercase leading-tight mt-0.5">
-                {shipment.destination.split(',')[0]} RECEPTION
+                {shipment.recipientName || `${shipment.destination.split(',')[0]} RECEPTION`}
               </div>
               <div className="text-xs font-semibold uppercase leading-snug mt-1">
-                <div>DELIVERY ADDRESS SUITE 400</div>
-                <div>{shipment.destination.toUpperCase()}</div>
+                <div>{(shipment.recipientAddress || shipment.destination).toUpperCase()}</div>
+                {shipment.recipientPhone && (
+                  <div className="text-[10px] font-mono mt-0.5">TEL: {shipment.recipientPhone}</div>
+                )}
               </div>
+              {shipment.itemDescription && (
+                <div className="mt-1.5 text-[10px] font-mono text-neutral-700 uppercase">
+                  REF: {shipment.itemDescription}
+                </div>
+              )}
               {shipment.signatureRequired && (
                 <div className="mt-2 inline-block border border-black px-1.5 py-0.5 text-[9px] font-extrabold tracking-widest uppercase">
                   DIRECT SIGNATURE REQUIRED

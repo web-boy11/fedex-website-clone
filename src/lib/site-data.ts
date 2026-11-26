@@ -117,6 +117,15 @@ export type TrackingEvent = {
   description: string
 }
 
+export type ShipmentPayment = {
+  amount: number
+  method: string
+  reference: string
+  paidAt: string
+  receiptId: string
+  status: 'paid' | 'pending_verification'
+}
+
 export type Shipment = {
   trackingNumber: string
   status: TrackingStatus
@@ -133,6 +142,18 @@ export type Shipment = {
   /** 0–1: how far along the route the latest scan puts the package. */
   progress: number
   events: Array<TrackingEvent>
+  /** Extended dispatch & cross-site sync fields */
+  senderName?: string
+  senderAddress?: string
+  senderEmail?: string
+  recipientName?: string
+  recipientAddress?: string
+  recipientEmail?: string
+  recipientPhone?: string
+  itemDescription?: string
+  sourcePlatform?: 'fedex' | 'tradeenergyhub'
+  orderNumber?: string
+  payment?: ShipmentPayment
 }
 
 export const trackingStatusLabels: Record<TrackingStatus, string> = {

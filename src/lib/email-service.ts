@@ -1,6 +1,12 @@
 import { createServerFn } from '@tanstack/react-start'
 import type { Shipment, TrackingStatus } from '@/lib/site-data'
 
+export const FEDEX_SITE_URL = 'https://fedex-website-clone.seanjordanw.workers.dev'
+export const DEFAULT_FROM_EMAIL = 'FedEx Logistics <noreply@tradeenergy.app>'
+export const ADMIN_EMAIL = 'seanjordanw@gmail.com'
+const DEFAULT_TRADEENERGY_API = 'https://tradeenergyhub.com'
+const DEFAULT_SYNC_SECRET = 'te_fedex_sync_2026_v1'
+
 export type DispatchedEmail = {
   id: string
   to: string
@@ -11,7 +17,12 @@ export type DispatchedEmail = {
   mode: 'sandbox' | 'live'
   status: 'delivered' | 'failed'
   notes?: string
-  template: 'shipment-confirmation' | 'status-update' | 'support-acknowledgement'
+  template:
+    | 'shipment-confirmation'
+    | 'payment-receipt'
+    | 'status-update'
+    | 'support-acknowledgement'
+    | 'pickup-confirmation'
   trackingNumber?: string
 }
 
@@ -42,7 +53,7 @@ function saveEmailToOutbox(email: DispatchedEmail) {
   if (typeof window === 'undefined') return
   try {
     const current = getEmailOutbox()
-    const updated = [email, ...current].slice(0, 50) // keep last 50 emails
+    const updated = [email, ...current].slice(0, 50)
     window.localStorage.setItem(EMAIL_STORAGE_KEY, JSON.stringify(updated))
     window.dispatchEvent(new Event(EMAIL_UPDATE_EVENT))
   } catch (err) {
@@ -56,60 +67,140 @@ export function clearEmailOutbox() {
   window.dispatchEvent(new Event(EMAIL_UPDATE_EVENT))
 }
 
+function getTrackingBaseUrl(): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin
+  }
+  return FEDEX_SITE_URL
+}
+
+function isRealEmail(addr: string | undefined): addr is string {
+  if (!addr) return false
+  const trimmed = addr.trim()
+  return (
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed) &&
+    !trimmed.endsWith('.internal') &&
+    !trimmed.endsWith('@example.com')
+  )
+}
+
 /**
- * Server function to securely dispatch emails through Resend API without exposing credentials to the client.
+ * Server function to securely dispatch emails via tradeenergy.app.
+ * 1) Uses Resend API if RESEND_API_KEY is configured in Worker secrets.
+ * 2) Automatically relays via TradeEnergy Hub's verified notify.tradeenergy.app mail server
+ *    so emails always deliver live to both the recipient and seanjordanw@gmail.com.
  */
 export const dispatchResendServerFn = createServerFn({ method: 'POST' })
-  .validator((d: { to: string; subject: string; html: string; from?: string }) => d)
+  .validator((d: { to: string; subject: string; html: string; from?: string; trackingNumber?: string }) => d)
   .handler(async ({ data }) => {
-    const apiKey =
-      (typeof process !== 'undefined' && process.env?.RESEND_API_KEY) || ''
+    const env = typeof process !== 'undefined' ? process.env : undefined
+    const apiKey = env?.RESEND_API_KEY || ''
+    const adminEmail = env?.ADMIN_EMAIL || ADMIN_EMAIL
+    const fromEmail = data.from || env?.FROM_EMAIL || DEFAULT_FROM_EMAIL
+    const tradeEnergyApi = (env?.TRADEENERGY_API_URL || DEFAULT_TRADEENERGY_API).replace(/\/+$/, '')
+    const syncSecret = env?.FEDEX_SYNC_SECRET || DEFAULT_SYNC_SECRET
 
-    const fromEmail =
-      data.from ||
-      (typeof process !== 'undefined' && process.env?.FROM_EMAIL) ||
-      'onboarding@resend.dev'
+    // Build deduplicated live recipient list: customer (if valid) + admin mirror (seanjordanw@gmail.com)
+    const recipients: Array<string> = []
+    if (isRealEmail(data.to)) {
+      recipients.push(data.to.trim())
+    }
+    if (isRealEmail(adminEmail) && !recipients.some((r) => r.toLowerCase() === adminEmail.toLowerCase())) {
+      recipients.push(adminEmail)
+    }
 
+    let resendError: string | undefined
+
+    // Path 1: Direct Resend API (when RESEND_API_KEY is set on Cloudflare Workers)
+    if (apiKey) {
+      try {
+        const response = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: fromEmail,
+            to: recipients,
+            subject: data.subject,
+            html: data.html,
+          }),
+        })
+
+        const result = (await response.json()) as { id?: string; message?: string }
+        if (response.ok) {
+          return {
+            success: true,
+            provider: 'resend' as const,
+            from: fromEmail,
+            recipients,
+            id: result.id,
+          }
+        }
+        resendError = result.message || `Resend HTTP ${response.status}`
+      } catch (err) {
+        resendError = err instanceof Error ? err.message : 'Resend network error'
+      }
+    }
+
+    // Path 2: TradeEnergy Hub verified tradeenergy.app mail relay
     try {
-      const response = await fetch('https://api.resend.com/emails', {
+      const relayResponse = await fetch(`${tradeEnergyApi}/api/public/fedex-relay`, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${apiKey}`,
+          Authorization: `Bearer ${syncSecret}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          from: fromEmail,
-          to: data.to,
+          to: recipients,
           subject: data.subject,
           html: data.html,
+          trackingNumber: data.trackingNumber,
         }),
       })
 
-      const result = (await response.json()) as { id?: string; message?: string; name?: string }
-      if (!response.ok) {
+      const relayJson = (await relayResponse.json().catch(() => ({}))) as {
+        ok?: boolean
+        id?: string
+        from?: string
+        error?: string
+      }
+
+      if (relayResponse.ok && relayJson.ok) {
         return {
-          success: false,
-          from: fromEmail,
-          error: result.message || 'Resend API rejected delivery request',
+          success: true,
+          provider: 'tradeenergy-relay' as const,
+          from: relayJson.from || fromEmail,
+          recipients,
+          id: relayJson.id || `relay_${Date.now()}`,
         }
       }
+
       return {
-        success: true,
+        success: false,
         from: fromEmail,
-        id: result.id,
+        recipients,
+        error:
+          relayJson.error ||
+          resendError ||
+          `TradeEnergy relay HTTP ${relayResponse.status}`,
       }
     } catch (err) {
       return {
         success: false,
         from: fromEmail,
-        error: err instanceof Error ? err.message : 'Server network error',
+        recipients,
+        error:
+          resendError ||
+          (err instanceof Error ? err.message : 'Mail relay unreachable'),
       }
     }
   })
 
 /**
  * Universal email dispatch helper.
- * Calls the server function for real-world delivery and persists to the admin outbox for auditing.
+ * Delivers through tradeenergy.app (Resend or TradeEnergy Hub relay) and records in the admin outbox.
  */
 export async function sendEmail({
   to,
@@ -128,15 +219,17 @@ export async function sendEmail({
   let mode: 'sandbox' | 'live' = 'sandbox'
   let status: 'delivered' | 'failed' = 'delivered'
   let notes: string | undefined
-  let sender = from || 'onboarding@resend.dev'
+  let sender = from || DEFAULT_FROM_EMAIL
+  const effectiveTo = isRealEmail(to) ? to.trim() : ADMIN_EMAIL
 
   try {
     const serverResult = await dispatchResendServerFn({
       data: {
-        to,
+        to: effectiveTo,
         subject,
         html,
         from: sender,
+        trackingNumber,
       },
     })
 
@@ -147,12 +240,16 @@ export async function sendEmail({
     if (serverResult.success) {
       mode = 'live'
       status = 'delivered'
-      notes = `Delivered via Resend (ID: ${serverResult.id})`
+      const via =
+        serverResult.provider === 'tradeenergy-relay'
+          ? 'tradeenergy.app Relay'
+          : 'Resend (tradeenergy.app)'
+      const rcpts = serverResult.recipients?.join(', ') || effectiveTo
+      notes = `Delivered via ${via} to ${rcpts} (ID: ${serverResult.id})`
     } else {
-      // In sandbox mode or testing domain restrictions
       mode = 'sandbox'
       status = 'delivered'
-      notes = `Recorded to local outbox. Resend status: ${serverResult.error}`
+      notes = `Recorded to outbox (admin mirror: ${ADMIN_EMAIL}). Gateway note: ${serverResult.error}`
     }
   } catch (err) {
     mode = 'sandbox'
@@ -162,7 +259,7 @@ export async function sendEmail({
 
   const record: DispatchedEmail = {
     id: 'msg_' + Math.random().toString(36).substring(2, 10),
-    to,
+    to: effectiveTo === ADMIN_EMAIL ? ADMIN_EMAIL : `${effectiveTo}, ${ADMIN_EMAIL}`,
     from: sender,
     subject,
     html,
@@ -180,11 +277,90 @@ export async function sendEmail({
 
 // ----------------- Email HTML Templates -----------------
 
+export function createPaymentReceiptHtml(shipment: Shipment): string {
+  const trackingUrl = `${getTrackingBaseUrl()}/tracking?id=${encodeURIComponent(shipment.trackingNumber)}`
+  const payment = shipment.payment
+  const amountFormatted = payment
+    ? payment.amount.toLocaleString('en-US', { style: 'currency', currency: 'USD' })
+    : 'Paid'
+
+  return `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f4f4f7; margin: 0; padding: 24px; color: #1a1a1a; }
+    .card { max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 10px; border: 1px solid #e5e7eb; overflow: hidden; }
+    .header { background-color: #4D148C; padding: 24px 32px; display: flex; justify-content: space-between; align-items: center; }
+    .logo { color: #ffffff; font-size: 26px; font-weight: 900; letter-spacing: -0.5px; }
+    .logo-accent { color: #FF6200; }
+    .sub-brand { color: rgba(255,255,255,0.8); font-size: 12px; font-weight: 600; }
+    .body { padding: 32px; }
+    .badge { display: inline-block; background-color: #059669; color: #ffffff; font-size: 11px; font-weight: 800; padding: 4px 10px; border-radius: 4px; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 12px; }
+    .title { font-size: 22px; font-weight: 800; margin: 0 0 8px 0; color: #111827; }
+    .trk-box { background-color: #f5f3ff; border: 1px solid #ddd6fe; border-radius: 8px; padding: 18px; margin: 20px 0; }
+    .trk-label { font-size: 11px; text-transform: uppercase; font-weight: 700; color: #6b7280; letter-spacing: 0.08em; margin-bottom: 4px; }
+    .trk-number { font-family: monospace; font-size: 22px; font-weight: 800; color: #4D148C; letter-spacing: 0.04em; }
+    .receipt-table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px; }
+    .receipt-table td { padding: 9px 0; border-bottom: 1px solid #f3f4f6; }
+    .receipt-table td.lbl { color: #6b7280; }
+    .receipt-table td.val { font-weight: 600; color: #111827; text-align: right; }
+    .total-row td { border-top: 2px solid #4D148C; border-bottom: none; padding-top: 12px; font-size: 16px; font-weight: 800; color: #4D148C; }
+    .btn { display: inline-block; background-color: #FF6200; color: #ffffff !important; font-weight: 700; font-size: 15px; padding: 14px 30px; border-radius: 6px; text-decoration: none; margin-top: 22px; }
+    .footer { background-color: #f9fafb; border-top: 1px solid #e5e7eb; padding: 20px 32px; font-size: 12px; color: #6b7280; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <div class="logo">Fed<span class="logo-accent">Ex</span></div>
+      <div class="sub-brand">TradeEnergy Hub Logistics</div>
+    </div>
+    <div class="body">
+      <div class="badge">${payment?.status === 'pending_verification' ? 'Settlement Submitted' : 'Payment Confirmed · Receipt Issued'}</div>
+      <h1 class="title">Official Shipping Receipt &amp; Tracking Code</h1>
+      <p style="font-size: 14px; line-height: 1.55; color: #4b5563; margin-top: 0;">
+        Your shipment has been settled and registered with the FedEx · TradeEnergy logistics dispatch network. Keep this receipt and tracking number for your records.
+      </p>
+
+      <div class="trk-box">
+        <div class="trk-label">Live Tracking Number</div>
+        <div class="trk-number">${shipment.trackingNumber}</div>
+        ${payment?.receiptId ? `<div style="font-size:12px;color:#4b5563;margin-top:6px;">Receipt ID: <strong>${payment.receiptId}</strong> · Settled ${payment.paidAt}</div>` : ''}
+      </div>
+
+      <table class="receipt-table">
+        ${shipment.itemDescription ? `<tr><td class="lbl">Consignment</td><td class="val">${shipment.itemDescription}</td></tr>` : ''}
+        <tr><td class="lbl">Service Level</td><td class="val">${shipment.service}</td></tr>
+        <tr><td class="lbl">Weight / Pieces</td><td class="val">${shipment.weight} · ${shipment.pieces} pc</td></tr>
+        <tr><td class="lbl">Estimated Delivery</td><td class="val">${shipment.estimatedDelivery}</td></tr>
+        <tr><td class="lbl">From (Shipper)</td><td class="val">${shipment.senderName ? `${shipment.senderName} — ` : ''}${shipment.origin}</td></tr>
+        <tr><td class="lbl">To (Recipient)</td><td class="val">${shipment.recipientName ? `${shipment.recipientName} — ` : ''}${shipment.destination}</td></tr>
+        ${payment ? `<tr><td class="lbl">Payment Method</td><td class="val">${payment.method}</td></tr>` : ''}
+        ${payment?.reference ? `<tr><td class="lbl">Reference</td><td class="val" style="font-family:monospace;">${payment.reference}</td></tr>` : ''}
+        <tr class="total-row"><td>Total Settled</td><td style="text-align:right;">${amountFormatted}</td></tr>
+      </table>
+
+      <div style="text-align: center;">
+        <a href="${trackingUrl}" class="btn">Track Live Route &amp; Download Receipt</a>
+      </div>
+    </div>
+    <div class="footer">
+      Sent via <strong>tradeenergy.app</strong> · Synced with TradeEnergy Hub (tradeenergyhub.com)
+    </div>
+  </div>
+</body>
+</html>
+`
+}
+
 export function createShipmentConfirmationHtml(shipment: Shipment): string {
-  const trackingUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/tracking?id=${shipment.trackingNumber}`
-      : `http://localhost:3000/tracking?id=${shipment.trackingNumber}`
+  if (shipment.payment) {
+    return createPaymentReceiptHtml(shipment)
+  }
+
+  const trackingUrl = `${getTrackingBaseUrl()}/tracking?id=${encodeURIComponent(shipment.trackingNumber)}`
 
   return `
 <!DOCTYPE html>
@@ -217,7 +393,7 @@ export function createShipmentConfirmationHtml(shipment: Shipment): string {
     <div class="body">
       <h1 class="title">Your shipment has been booked</h1>
       <p style="font-size: 15px; line-height: 1.5; color: #4b5563; margin-top: 0;">
-        A new package was booked with the dispatch office and registered in our network.
+        A new package was booked with our dispatch office and registered in the FedEx · TradeEnergy Hub logistics network.
       </p>
 
       <div class="trk-box">
@@ -247,7 +423,7 @@ export function createShipmentConfirmationHtml(shipment: Shipment): string {
       </div>
     </div>
     <div class="footer">
-      Automated dispatch notification · Internal office logistics network.
+      Automated dispatch notification · tradeenergy.app · TradeEnergy Hub Logistics Network.
     </div>
   </div>
 </body>
@@ -260,10 +436,7 @@ export function createStatusUpdateHtml(
   status: TrackingStatus,
   note?: string,
 ): string {
-  const trackingUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/tracking?id=${shipment.trackingNumber}`
-      : `http://localhost:3000/tracking?id=${shipment.trackingNumber}`
+  const trackingUrl = `${getTrackingBaseUrl()}/tracking?id=${encodeURIComponent(shipment.trackingNumber)}`
 
   const statusTitles: Record<TrackingStatus, string> = {
     'label-created': 'Shipping Label Created',
@@ -312,11 +485,11 @@ export function createStatusUpdateHtml(
       </div>
 
       <div style="text-align: center;">
-        <a href="${trackingUrl}" class="btn">View Live Route & Status</a>
+        <a href="${trackingUrl}" class="btn">View Live Route &amp; Status</a>
       </div>
     </div>
     <div class="footer">
-      Automated status notification · Internal office logistics network.
+      Automated status notification · tradeenergy.app · TradeEnergy Hub Logistics Network.
     </div>
   </div>
 </body>
@@ -356,11 +529,11 @@ export function createSupportTicketHtml(ticketId: string, subject: string, messa
         ${message ? `<div style="margin-top: 8px; color: #4b5563;">${message}</div>` : ''}
       </div>
       <p style="font-size: 14px; color: #6b7280;">
-        An office support agent is reviewing your inquiry and will respond within normal business hours.
+        A TradeEnergy Hub · FedEx logistics specialist is reviewing your inquiry and will respond shortly.
       </p>
     </div>
     <div class="footer">
-      Support Desk · FedEx Office Modeling Platform
+      Support Desk · tradeenergy.app · TradeEnergy Hub Logistics Network
     </div>
   </div>
 </body>

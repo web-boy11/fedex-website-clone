@@ -58,6 +58,7 @@ import {
 } from '@/lib/shipment-store'
 import { ShippingLabel } from '@/components/site/shipping-label'
 import {
+  ADMIN_EMAIL,
   sendEmail,
   createStatusUpdateHtml,
   getEmailOutbox,
@@ -230,9 +231,9 @@ function AdminDashboard({ onLock }: { onLock: () => void }) {
       description: eventDescription || undefined,
     })
 
-    // Dispatch status update email notification
+    // Dispatch status update email notification via tradeenergy.app (recipient + seanjordanw@gmail.com)
     void sendEmail({
-      to: 'customer@office-model.internal',
+      to: activeShipment.recipientEmail || activeShipment.senderEmail || ADMIN_EMAIL,
       subject: `Tracking Update #${activeShipment.trackingNumber} — ${newStatus.replace('-', ' ').toUpperCase()}`,
       html: createStatusUpdateHtml(activeShipment, newStatus, eventDescription || eventLocation),
       template: 'status-update',
@@ -278,7 +279,7 @@ const handleSendTestEmail = async (e: React.FormEvent) => {
         template: 'status-update',
       })
       if (res.mode === 'live') {
-        toast.success(`Live email dispatched to ${testEmailTo} via Resend!`)
+        toast.success(`Live email dispatched to ${testEmailTo} via tradeenergy.app!`)
       } else {
         toast.info(`Email recorded to local Outbox (${res.notes || 'sandbox mode'})`)
       }
@@ -310,7 +311,7 @@ const handleSendTestEmail = async (e: React.FormEvent) => {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className="border-emerald-500 text-emerald-700 bg-emerald-50">
-            Email System: Resend Active
+            Email System: tradeenergy.app Active
           </Badge>
           <Button
             variant="outline"
@@ -592,7 +593,7 @@ const handleSendTestEmail = async (e: React.FormEvent) => {
                                     : 'bg-amber-100 text-amber-800'
                                 )}
                               >
-                                {msg.mode === 'live' ? 'Live (Resend)' : 'Sandbox / Safe'}
+                                {msg.mode === 'live' ? 'Live (tradeenergy.app)' : 'Sandbox / Safe'}
                               </span>
                               {msg.notes && (
                                 <span className="text-[10px] text-muted-foreground line-clamp-1 max-w-[200px]" title={msg.notes}>
